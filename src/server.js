@@ -20,11 +20,12 @@ import { dirname, join } from 'path';
 
 // Services
 import { fetchCDPTargets, connectToCDP, isKiroChatWebview } from './services/cdp.js';
-import { captureMetadata, captureCSS, captureSnapshot, captureEditor } from './services/snapshot.js';
+import { captureMetadata, captureCSS, captureSnapshot, captureEditor, checkChatVersion } from './services/snapshot.js';
 
 // Utils
 import { generateId, computeHash } from './utils/hash.js';
 import { getLocalIP } from './utils/network.js';
+import { enablePerf, timeAsync, count, gauge, sampleChange } from './utils/perf.js';
 import {
   CDP_PORTS,
   DISCOVERY_INTERVAL_ACTIVE,
@@ -32,7 +33,9 @@ import {
   SNAPSHOT_INTERVAL_ACTIVE,
   SNAPSHOT_INTERVAL_IDLE,
   SNAPSHOT_IDLE_THRESHOLD,
-  WEBVIEW_PROBE_TTL_MS
+  WEBVIEW_PROBE_TTL_MS,
+  CHAT_TURN_LIMIT,
+  CHAT_FULL_CAPTURE_INTERVAL_MS
 } from './utils/constants.js';
 
 // Auth
@@ -61,6 +64,8 @@ const __dirname = dirname(__filename);
 
 const PORT = process.env.PORT || 3050;
 const AUTH = process.argv.includes('--auth');
+
+if (process.argv.includes('--perf')) enablePerf();
 
 // Configure authentication
 setAuthEnabled(AUTH);
@@ -221,6 +226,11 @@ async function discoverTargets() {
               snapshot: null,
               css: null,
               snapshotHash: null,
+              turnLimit: CHAT_TURN_LIMIT,
+              turnLimitSessionId: '',
+              capturedVersion: null,
+              capturedTurnLimit: 0,
+              capturedAt: 0,
               editor: null,
               editorHash: null
             });
@@ -300,10 +310,26 @@ async function discoverTargets() {
 // Snapshot Polling
 // =============================================================================
 
+/**
+ * @returns {boolean} Whether any mobile client is connected
+ */
+function hasOpenClients() {
+  if (!wss) return false;
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) return true;
+  }
+  return false;
+}
+
 let _snapshotRunning = false;
 async function pollSnapshots() {
   if (_snapshotRunning) return;
+  // Capturing a long chat keeps Kiro's renderer busy for hundreds of
+  // milliseconds, so skip it entirely while nobody is watching. A client that
+  // connects triggers a poll right away (see the WebSocket connection handler).
+  if (!hasOpenClients()) return;
   _snapshotRunning = true;
+  const pollStart = performance.now();
   try {
   let anyChanges = false;
 
@@ -314,19 +340,46 @@ async function pollSnapshots() {
 
       // Capture CSS once
       if (cascade.css === null) {
-        cascade.css = await captureCSS(cdp);
+        cascade.css = await timeAsync('captureCSS', () => captureCSS(cdp));
+        gauge('cssBytes', cascade.css ? cascade.css.length : 0);
       }
 
       // Capture metadata
-      const metadata = await captureMetadata(cdp);
+      const metadata = await timeAsync('captureMetadata', () => captureMetadata(cdp));
       cascade.metadata.chatTitle = metadata.chatTitle || cascade.metadata.chatTitle;
       cascade.metadata.isActive = metadata.isActive;
 
-      // Capture chat snapshot
-      const snapshot = await captureSnapshot(cdp);
+      // Copy the chat only when the watcher in Kiro's page saw a change since the
+      // last copy, when the phone asked for a different number of turns, or as a
+      // safety net every CHAT_FULL_CAPTURE_INTERVAL_MS for changes the watcher
+      // cannot see. The version is read before copying, so a change that lands
+      // during the copy is picked up by the next poll.
+      const version = await timeAsync('checkChatVersion', () => checkChatVersion(cdp));
+      const turnLimit = cascade.turnLimit;
+      const now = Date.now();
+      const unchanged = version !== null
+        && version === cascade.capturedVersion
+        && turnLimit === cascade.capturedTurnLimit
+        && now - cascade.capturedAt < CHAT_FULL_CAPTURE_INTERVAL_MS;
+      if (unchanged) count('captureSkipped');
+      const snapshot = unchanged ? null : await timeAsync('captureSnapshot', () => captureSnapshot(cdp, { turnLimit }));
       if (snapshot) {
+        cascade.capturedVersion = version;
+        cascade.capturedTurnLimit = turnLimit;
+        cascade.capturedAt = now;
+        // Earlier turns the phone asked to see belong to the session they were
+        // requested in; switching to another chat starts from the default again.
+        // The session id is briefly missing while Kiro switches, so only a
+        // different, non-empty id counts as a switch.
+        if (snapshot.sessionId && snapshot.sessionId !== cascade.turnLimitSessionId) {
+          if (cascade.turnLimitSessionId) cascade.turnLimit = CHAT_TURN_LIMIT;
+          cascade.turnLimitSessionId = snapshot.sessionId;
+        }
+        gauge('chatHtmlBytes', snapshot.html?.length || 0);
         const newHash = computeHash(snapshot.html);
         if (newHash !== cascade.snapshotHash) {
+          count('chatChanges');
+          sampleChange('chat', cascade.snapshot?.html, snapshot.html);
           cascade.snapshot = snapshot;
           cascade.snapshotHash = newHash;
           broadcastSnapshotUpdate(cascadeId, 'chat');
@@ -340,10 +393,11 @@ async function pollSnapshots() {
         || (mainWindows.size > 0 ? [...mainWindows.values()][0].cdp : null);
       const contextId = mainCDP?.rootContextId;
       if (mainCDP && contextId) {
-        const editor = await captureEditor(mainCDP);
+        const editor = await timeAsync('captureEditor', () => captureEditor(mainCDP));
         if (editor?.hasContent) {
           const editorHash = computeHash(editor.content + editor.fileName);
           if (editorHash !== cascade.editorHash) {
+            count('editorChanges');
             cascade.editor = editor;
             cascade.editorHash = editorHash;
             broadcastSnapshotUpdate(cascadeId, 'editor');
@@ -362,7 +416,12 @@ async function pollSnapshots() {
   }
 
   adjustSnapshotInterval(anyChanges);
-  } finally { _snapshotRunning = false; }
+  gauge('pollIntervalMs', pollingState.snapshotIntervalMs);
+  } finally {
+    _snapshotRunning = false;
+    count('polls');
+    gauge('pollMs', (performance.now() - pollStart).toFixed(1));
+  }
 }
 
 // =============================================================================
@@ -422,9 +481,12 @@ let wss; // Will be set after server creation
 function broadcastSnapshotUpdate(cascadeId, panel = 'chat') {
   if (!wss) return;
   const message = JSON.stringify({ type: 'snapshot_update', cascadeId, panel });
+  let sent = 0;
   for (const client of wss.clients) {
-    try { if (client.readyState === WebSocket.OPEN) client.send(message); } catch (e) {}
+    try { if (client.readyState === WebSocket.OPEN) { client.send(message); sent++; } } catch (e) {}
   }
+  count(`broadcast_${panel}`);
+  gauge('wsClients', sent);
 }
 
 function serializeCascades() {
@@ -510,7 +572,7 @@ app.use(authMiddleware);
 app.use(express.static(join(__dirname, 'public')));
 
 // Mount API routes
-app.use('/', createApiRouter(cascades, mainWindows));
+app.use('/', createApiRouter(cascades, mainWindows, { refreshSnapshots: () => pollSnapshots() }));
 
 // Global error handler - prevents unhandled route errors from crashing the server
 app.use((err, req, res, next) => {
@@ -545,6 +607,11 @@ wss.on('connection', (ws, req) => {
 
   // Send cascade list on connect
   try { ws.send(JSON.stringify({ type: 'cascade_list', cascades: serializeCascades() })); } catch (e) {}
+
+  // Polling is skipped while no client is connected, so refresh right away.
+  // When no IDE window is known yet (it may have started after the last
+  // discovery, which runs only every 30s once stable), look for one first.
+  (cascades.size === 0 ? discoverTargets() : Promise.resolve()).then(() => pollSnapshots());
 
   ws.on('close', () => console.log(`[WebSocket] Client disconnected from ${clientIP}`));
   ws.on('error', (err) => console.error(`[WebSocket] Error from ${clientIP}:`, err.message));

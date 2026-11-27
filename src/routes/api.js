@@ -6,6 +6,8 @@ import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
+import zlib from 'zlib';
+import { promisify } from 'util';
 import { injectMessage } from '../services/message.js';
 import { clickElement } from '../services/click.js';
 import {
@@ -18,8 +20,40 @@ import {
   getLanguageFromExtension,
   isCodeFile,
   MAX_FILE_SEARCH_DEPTH,
-  MAX_WORKSPACE_DEPTH
+  MAX_WORKSPACE_DEPTH,
+  CHAT_TURN_PAGE
 } from '../utils/constants.js';
+
+const gzip = promisify(zlib.gzip);
+
+/**
+ * Send a large text body, gzipped when the client accepts it. The compressed
+ * bytes are cached on `cache` keyed by the exact source value, so every client
+ * fetching the same snapshot reuses one compression.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {object} cache - Object to hold `{ source, gzipped }` for this resource
+ * @param {*} source - Value the body was produced from (cache key, compared by identity)
+ * @param {() => string} toBody - Produces the body text from `source`
+ * @param {string} contentType
+ */
+async function sendCompressible(req, res, cache, source, toBody, contentType) {
+  res.set('Content-Type', contentType);
+  res.set('Vary', 'Accept-Encoding');
+  if (!/\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+    res.send(toBody());
+    return;
+  }
+  let gzipped = cache.source === source ? cache.gzipped : null;
+  if (!gzipped) {
+    gzipped = await gzip(Buffer.from(toBody(), 'utf8'));
+    cache.source = source;
+    cache.gzipped = gzipped;
+  }
+  res.set('Content-Encoding', 'gzip');
+  res.set('Content-Length', String(gzipped.length));
+  res.end(gzipped);
+}
 
 /**
  * Temp directory for files uploaded from the phone, to be injected into Kiro via CDP.
@@ -42,9 +76,11 @@ async function ensureUploadDir() {
  * Create API router
  * @param {Map} cascades - Cascade connections map
  * @param {Map} mainWindows - Map of windowId -> { cdp, wsUrl, title }
+ * @param {object} [options]
+ * @param {() => void} [options.refreshSnapshots] - Starts a snapshot poll now
  * @returns {Router} - Express router
  */
-export function createApiRouter(cascades, mainWindows) {
+export function createApiRouter(cascades, mainWindows, { refreshSnapshots = () => {} } = {}) {
   const router = Router();
 
   /**
@@ -66,20 +102,55 @@ export function createApiRouter(cascades, mainWindows) {
     res.json({ success: true });
   });
 
+  // Compressed bodies, cached per cascade until its snapshot or CSS changes.
+  const compressedSnapshots = new Map();
+  const compressedStyles = new Map();
+  const cacheFor = (map, id) => {
+    if (!map.has(id)) map.set(id, {});
+    return map.get(id);
+  };
+  const dropStaleCaches = () => {
+    for (const map of [compressedSnapshots, compressedStyles]) {
+      for (const id of map.keys()) if (!cascades.has(id)) map.delete(id);
+    }
+  };
+
   // GET /snapshot/:id - Get HTML snapshot for a cascade
-  router.get('/snapshot/:id', (req, res) => {
-    const cascade = cascades.get(req.params.id);
-    if (!cascade) return res.status(404).json({ error: 'Cascade not found' });
-    if (!cascade.snapshot) return res.status(404).json({ error: 'No snapshot available' });
-    res.json(cascade.snapshot);
+  router.get('/snapshot/:id', async (req, res, next) => {
+    try {
+      const cascade = cascades.get(req.params.id);
+      if (!cascade) return res.status(404).json({ error: 'Cascade not found' });
+      if (!cascade.snapshot) return res.status(404).json({ error: 'No snapshot available' });
+      dropStaleCaches();
+      const snapshot = cascade.snapshot;
+      await sendCompressible(req, res, cacheFor(compressedSnapshots, cascade.id), snapshot,
+        () => JSON.stringify(snapshot), 'application/json; charset=utf-8');
+    } catch (err) {
+      next(err);
+    }
   });
 
   // GET /styles/:id - Get CSS for a cascade
-  router.get('/styles/:id', (req, res) => {
+  router.get('/styles/:id', async (req, res, next) => {
+    try {
+      const cascade = cascades.get(req.params.id);
+      if (!cascade) return res.status(404).json({ error: 'Cascade not found' });
+      if (!cascade.css) return res.status(404).json({ error: 'No styles available' });
+      const css = cascade.css;
+      await sendCompressible(req, res, cacheFor(compressedStyles, cascade.id), css,
+        () => css, 'text/css; charset=utf-8');
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // POST /earlier-turns/:id - Include more of the older chat turns in snapshots
+  router.post('/earlier-turns/:id', (req, res) => {
     const cascade = cascades.get(req.params.id);
     if (!cascade) return res.status(404).json({ error: 'Cascade not found' });
-    if (!cascade.css) return res.status(404).json({ error: 'No styles available' });
-    res.type('text/css').send(cascade.css);
+    cascade.turnLimit += CHAT_TURN_PAGE;
+    refreshSnapshots();
+    res.json({ success: true, turnLimit: cascade.turnLimit });
   });
 
   // GET /editor/:id - Get editor snapshot

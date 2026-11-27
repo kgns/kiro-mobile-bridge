@@ -43,6 +43,64 @@ export async function captureMetadata(cdp) {
 }
 
 /**
+ * Read the chat's change version, installing the change watcher in Kiro's page
+ * first if it is not there yet.
+ *
+ * The watcher is a MutationObserver on the document the chat snapshot is taken
+ * from, plus listeners for state that changes without touching the DOM (the
+ * checked state of inputs and which element has focus, both of which the
+ * snapshot records). Every change bumps a counter, so a poll can skip the
+ * expensive copy of the chat when the version is the same as at the last copy.
+ * The version string includes an id that is new for every installation, so a
+ * reloaded page or a new document never reports a stale version as unchanged.
+ * The callbacks only increment a number; they never touch the DOM, so the watcher
+ * cannot trigger itself.
+ * @param {CDPConnection} cdp - CDP connection
+ * @returns {Promise<string|null>} Version string, or null if it could not be read
+ */
+export async function checkChatVersion(cdp) {
+  if (!cdp.rootContextId) return null;
+
+  const script = `(function() {
+    let targetDoc = document;
+    const activeFrame = document.getElementById('active-frame');
+    if (activeFrame && activeFrame.contentDocument) targetDoc = activeFrame.contentDocument;
+    if (!targetDoc.documentElement) return null;
+
+    let watch = window.__kmbChatWatch;
+    if (!watch || watch.doc !== targetDoc) {
+      if (watch) {
+        try { watch.stop(); } catch (e) { /* the old document is gone */ }
+      }
+      const state = { id: Math.random().toString(36).slice(2), version: 0, doc: targetDoc };
+      const bump = () => { state.version++; };
+      const observer = new MutationObserver(bump);
+      observer.observe(targetDoc.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+      const events = ['input', 'change', 'focusin', 'focusout'];
+      events.forEach(type => targetDoc.addEventListener(type, bump, true));
+      state.stop = () => {
+        observer.disconnect();
+        events.forEach(type => targetDoc.removeEventListener(type, bump, true));
+      };
+      window.__kmbChatWatch = watch = state;
+    }
+    return watch.id + ':' + watch.version;
+  })()`;
+
+  try {
+    const result = await cdp.call('Runtime.evaluate', {
+      expression: script,
+      contextId: cdp.rootContextId,
+      returnByValue: true
+    });
+    return typeof result.result?.value === 'string' ? result.result.value : null;
+  } catch (err) {
+    console.error('[Snapshot] Failed to read chat version:', err.message);
+    return null;
+  }
+}
+
+/**
  * Capture CSS styles from the page (run once per connection)
  * @param {CDPConnection} cdp - CDP connection
  * @returns {Promise<string>} - Combined CSS string
@@ -122,15 +180,21 @@ export async function captureCSS(cdp) {
 /**
  * Capture HTML snapshot of the chat interface
  * @param {CDPConnection} cdp - CDP connection
- * @returns {Promise<{html: string, bodyBg: string, bodyColor: string} | null>}
+ * @param {object} [options]
+ * @param {number} [options.turnLimit=0] - Keep only this many of the most recent
+ *   chat turns in the copy (0 keeps all). Cut turns are replaced by a
+ *   `.kmb-earlier-turns` element that carries the hidden count.
+ * @returns {Promise<{html: string, bodyBg: string, bodyColor: string, sessionId: string, hiddenTurns: number} | null>}
  */
-export async function captureSnapshot(cdp) {
+export async function captureSnapshot(cdp, { turnLimit = 0 } = {}) {
   if (!cdp.rootContextId) {
     console.log('[Snapshot] No rootContextId available');
     return null;
   }
+  const safeTurnLimit = Number.isInteger(turnLimit) && turnLimit > 0 ? turnLimit : 0;
   
   const script = `(function() {
+    const TURN_LIMIT = ${safeTurnLimit};
     let targetDoc = document;
     let targetBody = document.body;
     
@@ -150,8 +214,9 @@ export async function captureSnapshot(cdp) {
     
     for (const container of scrollContainers) {
       if (container.scrollHeight > container.clientHeight) {
-        const isHistoryPanel = container.matches('[class*="history"], [class*="History"], [class*="session-list"], [class*="SessionList"]') ||
-          container.closest('[class*="history"], [class*="History"], [class*="session-list"], [class*="SessionList"]');
+        // Exact class names: a substring match on "history" also hits file icons
+        // named after files like "change_history.py".
+        const isHistoryPanel = container.closest('.session-history, .session-history-list');
         
         if (isHistoryPanel) {
           container.scrollTop = 0;
@@ -253,6 +318,35 @@ export async function captureSnapshot(cdp) {
       }
     });
     
+    // Keep only the most recent turns. A turn starts at a user message (the
+    // element with data-prompt-turn-id) and runs up to the next one. This runs
+    // after every step above that pairs live and cloned elements by position,
+    // and after the data-kr stamping, so the refs on the remaining elements
+    // still point at the right live elements. Everything before the first kept
+    // turn goes, including Kiro's own "Load earlier messages" button, which
+    // comes back once all loaded turns are shown.
+    const focusedSessionEl = clone.querySelector('[data-focused-session-id]');
+    const sessionId = focusedSessionEl ? focusedSessionEl.getAttribute('data-focused-session-id') : '';
+    let hiddenTurns = 0;
+    const timeline = TURN_LIMIT > 0 ? clone.querySelector('.session-view-content') : null;
+    if (timeline) {
+      const turns = Array.from(timeline.children).filter(el => el.hasAttribute('data-prompt-turn-id'));
+      if (turns.length > TURN_LIMIT) {
+        hiddenTurns = turns.length - TURN_LIMIT;
+        const firstKept = turns[hiddenTurns];
+        while (timeline.firstChild && timeline.firstChild !== firstKept) timeline.removeChild(timeline.firstChild);
+        const marker = targetDoc.createElement('div');
+        marker.className = 'kmb-earlier-turns';
+        marker.setAttribute('data-hidden-turns', String(hiddenTurns));
+        const button = targetDoc.createElement('button');
+        button.type = 'button';
+        button.className = 'kmb-earlier-turns-button';
+        button.textContent = 'Show earlier turns (' + hiddenTurns + ' hidden)';
+        marker.appendChild(button);
+        timeline.insertBefore(marker, firstKept);
+      }
+    }
+    
     // Capture any portal/overlay content that might be outside the body
     // Radix UI and similar libraries render dropdowns in portals at document root
     const portals = targetDoc.querySelectorAll('[data-radix-portal], [data-radix-popper-content-wrapper], [class*="portal"], [class*="Portal"]');
@@ -328,7 +422,7 @@ export async function captureSnapshot(cdp) {
       // Placeholder removal failed, continue
     }
     
-    return { html: clone.outerHTML, bodyBg, bodyColor };
+    return { html: clone.outerHTML, bodyBg, bodyColor, sessionId, hiddenTurns };
   })()`;
   
   try {

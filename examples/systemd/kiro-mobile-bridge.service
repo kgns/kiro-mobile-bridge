@@ -1,0 +1,41 @@
+# Example systemd user service for kiro-mobile-bridge (Linux, WSL).
+#
+# The bridge runs all the time and attaches to Kiro whenever Kiro is up with its
+# debugging port open. While no phone is connected it only checks for Kiro every
+# 10-30 seconds and does not poll it.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp examples/systemd/kiro-mobile-bridge.service ~/.config/systemd/user/
+#   # edit WorkingDirectory, ExecStart and the Environment= lines below
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now kiro-mobile-bridge
+# Logs:
+#   journalctl --user -u kiro-mobile-bridge -f
+[Unit]
+Description=Kiro Mobile Bridge (phone UI for Kiro over LAN)
+After=network-online.target
+
+[Service]
+# Where you cloned the repository (%h is your home directory).
+WorkingDirectory=%h/kiro-mobile-bridge
+
+# Port for the phone UI.
+Environment=PORT=3050
+# Optional: scan only Kiro's debugging port, so another Electron app with a
+# debugging port open (VS Code, for example) is never picked up.
+#Environment=CDP_PORTS=9000
+
+# ExecStart needs an absolute path to node. /usr/bin/node fits most package
+# installs; for nvm or other version managers use the output of `command -v node`,
+# because systemd does not load your shell profile.
+# Append --auth to require an access code (shown in the logs), --perf to log
+# profiling summaries.
+ExecStart=/usr/bin/node %h/kiro-mobile-bridge/src/server.js
+
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

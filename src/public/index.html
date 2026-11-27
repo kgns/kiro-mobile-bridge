@@ -1225,6 +1225,10 @@
     // the bottom as content grows (streaming text, code highlighting, images).
     // Turns off the moment the user scrolls up, so they are never yanked down.
     let chatFollowMode = true, chatBodyResizeObserver = null;
+    // Kiro's session history view. Matched by exact class name: a substring match
+    // like [class*="history"] also hits file icons such as
+    // "07_change_history.py-name-file-icon" and pins normal chats to the top.
+    const SESSION_HISTORY_SELECTOR = '.session-history, .session-history-list';
     let tasksData = [], selectedTaskIndex = -1, tasksPollingTimer = null, lastTasksHash = '';
     let searchMatches = [], currentMatchIndex = -1;
 
@@ -1731,11 +1735,35 @@
         renderWindowSelect();
       } else if (data.type === 'snapshot_update' && data.cascadeId === selectedCascadeId) {
         const panel = data.panel || 'chat';
-        if (!isTypingInKiroInput && panel === activePanel && !isRendering) {
-          if (updateDebounceTimer) clearTimeout(updateDebounceTimer);
-          updateDebounceTimer = setTimeout(() => fetchPanelContent(panel, data.cascadeId, true), 50);
-        }
+        if (isTypingInKiroInput || panel !== activePanel) return;
+        if (document.hidden) { missedUpdateWhileHidden = true; return; }
+        schedulePushedUpdate(panel);
       }
+    }
+
+    // Nothing on a hidden page is seen, so pushed updates are not fetched or
+    // rendered while it is hidden; one refresh runs when it becomes visible.
+    let missedUpdateWhileHidden = false;
+
+    // Server-pushed updates fetch and render at most once per
+    // PUSHED_UPDATE_INTERVAL_MS. While the agent works, Kiro's chat changes
+    // several times a second, and on a long chat each fetch + render costs most
+    // of a second of main-thread time. A fetch that is already scheduled always
+    // loads the latest snapshot, so updates that arrive meanwhile are not lost.
+    const PUSHED_UPDATE_INTERVAL_MS = 1000;
+    let lastPushedUpdateAt = 0;
+
+    function schedulePushedUpdate(panel) {
+      if (updateDebounceTimer) return;
+      const wait = Math.max(50, lastPushedUpdateAt + PUSHED_UPDATE_INTERVAL_MS - Date.now());
+      updateDebounceTimer = setTimeout(async () => {
+        updateDebounceTimer = null;
+        if (panel !== activePanel || !selectedCascadeId || isTypingInKiroInput) return;
+        if (document.hidden) { missedUpdateWhileHidden = true; return; }
+        if (isRendering) { schedulePushedUpdate(panel); return; }
+        lastPushedUpdateAt = Date.now();
+        await fetchPanelContent(panel, selectedCascadeId, true);
+      }, wait);
     }
 
     function selectCascade(cascadeId) {
@@ -1872,6 +1900,7 @@
     function startTasksPolling(cascadeId) {
       if (tasksPollingTimer) return;
       tasksPollingTimer = setInterval(() => {
+        if (document.hidden) return;
         if (activePanel === 'tasks' && selectedCascadeId) fetchTasksContent(selectedCascadeId, true);
       }, 1000);
     }
@@ -2540,6 +2569,35 @@
           background: transparent !important;
         }
 
+        /* Kiro keeps its session loading overlay in the page and hides it with
+           opacity:0, so its logo and text animations run forever and keep the
+           phone repainting. Remove it from rendering while it is hidden; it is
+           absolutely positioned, so this does not change the layout. */
+        #chatContent .session-load-indicator[data-visible="false"] {
+          display: none !important;
+        }
+
+        /* Stands in for the older turns the server left out of the snapshot. */
+        #chatContent .kmb-earlier-turns {
+          display: flex !important;
+          justify-content: center !important;
+          padding: 12px 0 !important;
+        }
+        #chatContent .kmb-earlier-turns-button {
+          min-height: 44px !important;
+          padding: 10px 16px !important;
+          border-radius: 8px !important;
+          border: 1px solid #3c3c3c !important;
+          background: #2d2d30 !important;
+          color: #cccccc !important;
+          font-size: 14px !important;
+          cursor: pointer !important;
+        }
+        #chatContent .kmb-earlier-turns-button:disabled {
+          opacity: 0.6 !important;
+          cursor: default !important;
+        }
+
         /* =============================================================================
            KIRO CONTROLS SHEET
            When #chatContent has .controls-open, reveal Kiro's real composer toolbar
@@ -3002,8 +3060,9 @@
     // messages) and resets the scroll. Instead we reconcile the live DOM against
     // the incoming HTML in place: nodes that didn't change are left untouched, so
     // the browser never repaints them and scroll position is preserved. Only the
-    // genuinely new/changed nodes are created. This is a positional morph (no
-    // keys), which suits an append-mostly conversation.
+    // genuinely new/changed nodes are created. Nodes are paired by position,
+    // which suits an append-mostly conversation, except for the chat timeline,
+    // whose turns are paired by turn id (see morphTimeline).
     // -------------------------------------------------------------------------
     function morphAttributes(fromEl, toEl) {
       const fromAttrs = fromEl.attributes;
@@ -3026,7 +3085,85 @@
       }
       if (type === Node.ELEMENT_NODE) {
         morphAttributes(fromNode, toNode);
-        morphChildren(fromNode, toNode);
+        if (fromNode.classList.contains('session-view-content')) morphTimeline(fromNode, toNode);
+        else morphChildren(fromNode, toNode);
+      }
+    }
+
+    // Split Kiro's chat timeline (.session-view-content) into turns. The timeline
+    // is a flat list: a turn starts at the user message that carries
+    // data-prompt-turn-id and runs up to the next one. Whatever comes before the
+    // first turn (the earlier-turns button, Kiro's "Load earlier messages") is
+    // the 'lead' segment.
+    function timelineSegments(container) {
+      const segments = [{ key: 'lead', nodes: [] }];
+      for (let n = container.firstChild; n; n = n.nextSibling) {
+        if (n.nodeType === Node.ELEMENT_NODE && n.hasAttribute('data-prompt-turn-id')) {
+          segments.push({ key: 'turn:' + n.getAttribute('data-prompt-turn-id'), nodes: [] });
+        }
+        segments[segments.length - 1].nodes.push(n);
+      }
+      return segments;
+    }
+
+    // Morph the chat timeline turn by turn. When earlier turns are added at the
+    // top, or the oldest turn drops out of the snapshot's turn window, a
+    // positional morph pairs every turn with its neighbour and rewrites all of
+    // them. Pairing turns by id leaves unchanged turns alone; inside a turn, nodes
+    // are still morphed by position.
+    function morphTimeline(fromEl, toEl) {
+      const fromSegments = timelineSegments(fromEl);
+      const toSegments = timelineSegments(toEl);
+      const live = new Map(fromSegments.map(s => [s.key, s]));
+      const wanted = new Set(toSegments.map(s => s.key));
+      // Turn ids are unique in Kiro's timeline; if that ever stops holding,
+      // pairing by id is ambiguous, so fall back to the positional morph.
+      if (live.size !== fromSegments.length || wanted.size !== toSegments.length) {
+        morphChildren(fromEl, toEl);
+        return;
+      }
+
+      // Drop turns that are gone before placing anything, so the turns that
+      // stay are already in order and do not have to be moved.
+      for (const segment of fromSegments) {
+        if (!wanted.has(segment.key)) for (const node of segment.nodes) fromEl.removeChild(node);
+      }
+
+      // `cursor` is the live node at the position being filled next.
+      let cursor = fromEl.firstChild;
+      const place = (node) => {
+        if (node === cursor) cursor = cursor.nextSibling;
+        else fromEl.insertBefore(node, cursor);
+      };
+      const drop = (node) => {
+        if (node === cursor) cursor = cursor.nextSibling;
+        fromEl.removeChild(node);
+      };
+
+      for (const segment of toSegments) {
+        const match = live.get(segment.key);
+        const fromNodes = match ? match.nodes : [];
+        let i = 0;
+        for (; i < segment.nodes.length; i++) {
+          const toNode = segment.nodes[i];
+          const fromNode = fromNodes[i];
+          if (fromNode && fromNode.nodeType === toNode.nodeType && fromNode.nodeName === toNode.nodeName) {
+            morphNode(fromNode, toNode);
+            place(fromNode);
+          } else {
+            fromEl.insertBefore(document.importNode(toNode, true), cursor);
+            if (fromNode) drop(fromNode);
+          }
+        }
+        for (; i < fromNodes.length; i++) drop(fromNodes[i]);
+      }
+
+      // Every live node has been placed or dropped by now; anything left after
+      // the cursor is not part of the new timeline.
+      while (cursor) {
+        const next = cursor.nextSibling;
+        fromEl.removeChild(cursor);
+        cursor = next;
       }
     }
 
@@ -3058,14 +3195,90 @@
       }
     }
 
-    // Reconcile #chatBody's children against a freshly captured body HTML string.
-    // The snapshot is a serialized <body>; DOMParser rebuilds it off-document (no
-    // layout/paint), and we morph its children into the live body layer. Body-level
-    // attributes are intentionally not copied (matching the prior innerHTML path,
-    // which dropped the <body> wrapper).
-    function morphChatBody(liveEl, newHtml) {
-      const parsed = new DOMParser().parseFromString(newHtml, 'text/html');
-      morphChildren(liveEl, parsed.body);
+    // Parse a captured chat snapshot (a serialized <body>) off-document and apply
+    // the mobile-only cleanup to it there. Doing the cleanup before the morph means
+    // the morph receives the final markup: nodes that did not change compare equal,
+    // so their inline styles are not stripped and re-applied on every update, and
+    // the cleanup never touches the live, laid-out DOM.
+    function prepareChatSnapshot(html) {
+      const body = new DOMParser().parseFromString(html, 'text/html').body;
+      // Body-level attributes are never copied to the live page, so drop them here
+      // too: the cleanup's closest() lookups must not see Kiro's <body> classes.
+      for (const attr of [...body.attributes]) body.removeAttribute(attr.name);
+      removePlaceholderText(body);
+      fixContextWindowCircles(body);
+      hideRevertButton(body);
+      return body;
+    }
+
+    // Reconcile #chatBody's children against a prepared snapshot body.
+    function morphChatBody(liveEl, preparedBody) {
+      morphChildren(liveEl, preparedBody);
+    }
+
+    // Session id of the chat on screen, to tell a switch to another chat apart
+    // from an update of the same one.
+    let lastChatSessionId = '';
+
+    // -------------------------------------------------------------------------
+    // Earlier turns
+    //
+    // The server sends only the most recent turns and puts a
+    // .kmb-earlier-turns-button in place of the rest. Tapping it asks the server
+    // for more; the bigger snapshot then arrives as a normal pushed update.
+    // While waiting, remember the turn that was first on screen and its distance
+    // from the top of the chat view, so the view stays on it when the older
+    // turns are added above instead of jumping to the oldest one.
+    // -------------------------------------------------------------------------
+    const EARLIER_TURNS_ANCHOR_TTL_MS = 10000;
+    let pendingEarlierTurnsAnchor = null;
+
+    const chatTurnElements = () => document.querySelectorAll('#chatBody .session-view-content > [data-prompt-turn-id]');
+
+    // Turn ids of the chat under `root` (the live chat body or a prepared snapshot).
+    function chatTurnIds(root) {
+      const ids = new Set();
+      root.querySelectorAll('.session-view-content > [data-prompt-turn-id]').forEach(el => ids.add(el.getAttribute('data-prompt-turn-id')));
+      return ids;
+    }
+
+    async function showEarlierTurns(button) {
+      if (!selectedCascadeId || button.disabled) return;
+      const scroller = panels.chat.content;
+      const firstTurn = chatTurnElements()[0];
+      pendingEarlierTurnsAnchor = firstTurn ? {
+        turnId: firstTurn.getAttribute('data-prompt-turn-id'),
+        offset: firstTurn.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+        expires: Date.now() + EARLIER_TURNS_ANCHOR_TTL_MS
+      } : null;
+      button.disabled = true;
+      button.textContent = 'Loading earlier turns…';
+      try {
+        const r = await fetch(`/earlier-turns/${selectedCascadeId}`, { method: 'POST' });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      } catch (e) {
+        pendingEarlierTurnsAnchor = null;
+        button.disabled = false;
+        showToast('Could not load earlier turns', 2000);
+      }
+    }
+
+    // Called after every render's scroll positioning. Once the remembered turn is
+    // no longer the first one (older turns were added above it), the request is
+    // done: with `restore`, scroll so that turn sits where it was before the tap.
+    // Renders that pin the view elsewhere pass restore=false and only clear it,
+    // so a stale anchor can never move the view on a later update.
+    function settleEarlierTurnsAnchor(scroller, restore) {
+      const anchor = pendingEarlierTurnsAnchor;
+      if (!anchor) return;
+      if (Date.now() > anchor.expires) { pendingEarlierTurnsAnchor = null; return; }
+      const turns = [...chatTurnElements()];
+      const index = turns.findIndex(el => el.getAttribute('data-prompt-turn-id') === anchor.turnId);
+      if (index === 0) return;
+      pendingEarlierTurnsAnchor = null;
+      if (!restore || index < 0) return;
+      const offset = turns[index].getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+      scroller.scrollTop += offset - anchor.offset;
     }
 
     function renderChatSnapshot(snapshot, isUpdate = false) {
@@ -3147,22 +3360,41 @@
         }
 
         if (contentChanged || firstBuild) {
-          // First fill has nothing to preserve, so a direct assignment is cheapest.
-          // Subsequent updates morph in place so unchanged messages are never torn
-          // down (no full-frame repaint / "jump") and scroll position is kept.
-          if (!bodyHost.firstChild) {
-            bodyHost.innerHTML = contentHtml;
-          } else {
-            morphChatBody(bodyHost, contentHtml);
+          const prepared = prepareChatSnapshot(contentHtml);
+          const sessionEl = prepared.querySelector('[data-focused-session-id]');
+          const sessionId = sessionEl ? sessionEl.getAttribute('data-focused-session-id') : '';
+          // Two signals for "this is another chat": a different session id, or
+          // no turn in common with what is on screen. The second one matters
+          // because Kiro drops the session id while it switches tabs, and the
+          // snapshot already shows the other chat by then. Updates of the same
+          // chat always share turns, including when the turn window moves or
+          // earlier turns are added.
+          const liveTurnIds = chatTurnIds(bodyHost);
+          const newTurnIds = chatTurnIds(prepared);
+          const switchedById = !!(sessionId && lastChatSessionId && sessionId !== lastChatSessionId);
+          const switchedByTurns = liveTurnIds.size > 0 && ![...newTurnIds].some(id => liveTurnIds.has(id));
+          if (switchedById || switchedByTurns) {
+            // Morphing one conversation into an unrelated one touches every node
+            // (seconds on a long chat); starting from an empty body is far
+            // cheaper. The other chat opens at its latest message.
+            bodyHost.textContent = '';
+            pendingEarlierTurnsAnchor = null;
+            forceScrollBottom = true;
           }
+          // After a switch spotted by its turns alone the new id is not known yet;
+          // the next snapshot that carries it is then recorded, not seen as a switch.
+          if (sessionId) lastChatSessionId = sessionId;
+          else if (switchedByTurns) lastChatSessionId = '';
+
+          // Morph in place so unchanged messages are never torn down (no
+          // full-frame repaint / "jump") and scroll position is kept. On the first
+          // fill the morph simply appends everything.
+          morphChatBody(bodyHost, prepared);
           lastChatContentHash = contentHash;
           panels.chat.container.style.background = '#1e1e1e'; // Force fixed background, ignore snapshot.bodyBg
 
           // Run all synchronous DOM mutations BEFORE positioning the scroll, so the
           // final layout is known and we can scroll in the same frame (no visible jump).
-          removePlaceholderText();
-          fixContextWindowCircles();
-          hideRevertButton();
           makeInteractive();
         }
         hideLoading('chat');
@@ -3171,7 +3403,7 @@
         // else follows the conversation: pin to bottom when the view was just
         // opened/switched, on a fresh render, or when the user was already at the
         // bottom. Otherwise preserve the previous position.
-        const hasHistoryClass = panels.chat.content.querySelector('[class*="history"], [class*="History"], [class*="session-list"], [class*="SessionList"], [class*="conversation-list"], [class*="ConversationList"]');
+        const hasHistoryClass = panels.chat.content.querySelector(SESSION_HISTORY_SELECTOR);
         const pinToBottom = !hasHistoryClass && (forceScrollBottom || !isUpdate || wasAtBottom);
 
         // Sync follow mode to this render's intent so the ResizeObserver keeps (or
@@ -3181,15 +3413,18 @@
         const applyScroll = () => {
           const el = panels.chat.content;
           if (hasHistoryClass) {
-            const hist = el.querySelector('[class*="history"], [class*="History"], [class*="session-list"], [class*="SessionList"]');
+            const hist = el.querySelector('.session-history-list') || el.querySelector('.session-history');
             if (hist && hist.scrollHeight > hist.clientHeight) hist.scrollTop = 0;
             el.scrollTop = 0;
+            settleEarlierTurnsAnchor(el, false);
             return;
           }
           if (pinToBottom) {
             el.scrollTop = el.scrollHeight;
+            settleEarlierTurnsAnchor(el, false);
           } else if (hadContent) {
             el.scrollTop = prevScrollTop;
+            settleEarlierTurnsAnchor(el, true);
           }
         };
 
@@ -3220,10 +3455,72 @@
       }
     }
 
-    function hideRevertButton() {
+    // Elements under `root` whose trimmed, lower-cased text is exactly `target`
+    // (optionally also matching `filter`). Reading textContent on every element is
+    // quadratic in DOM depth and dominated render time on long chats, so this
+    // starts from the text nodes instead: a matching element can only contain
+    // non-blank text nodes that are pieces of `target`, and an ancestor's trimmed
+    // text is never shorter than its descendant's, so each walk up stops as soon
+    // as the text outgrows `target`.
+    function findElementsWithExactText(root, target, filter) {
+      const found = new Set();
+      const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const piece = node.nodeValue.trim().toLowerCase();
+        if (!piece || !target.includes(piece)) continue;
+        for (let el = node.parentElement; el && el !== root; el = el.parentElement) {
+          const text = el.textContent.trim().toLowerCase();
+          if (text.length > target.length) break;
+          if (text === target && (!filter || el.matches(filter))) found.add(el);
+        }
+      }
+      return found;
+    }
+
+    // Map of every element under `root` to `el.textContent.trim().length`,
+    // computed bottom-up in a single pass over the tree. Each element's text is
+    // summarised as (length, leading whitespace, trailing whitespace), and a
+    // parent combines its children's summaries in order, so no text is copied.
+    function computeTrimmedTextLengths(root) {
+      const isSpace = ch => /\s/.test(ch);
+      const textSummary = (str) => {
+        const len = str.length;
+        let lead = 0;
+        while (lead < len && isSpace(str[lead])) lead++;
+        if (lead === len) return { len, lead, trail: len };
+        let trail = 0;
+        while (isSpace(str[len - 1 - trail])) trail++;
+        return { len, lead, trail };
+      };
+      // A summary is blank when all of it is whitespace (lead === len).
+      const join = (a, b) => ({
+        len: a.len + b.len,
+        lead: a.lead === a.len ? a.len + b.lead : a.lead,
+        trail: b.trail === b.len ? b.len + a.trail : b.trail
+      });
+
+      const summaries = new Map();
+      const lengths = new Map();
+      const elements = root.getElementsByTagName('*');
+      for (let i = elements.length - 1; i >= 0; i--) {
+        const el = elements[i];
+        let summary = { len: 0, lead: 0, trail: 0 };
+        for (let child = el.firstChild; child; child = child.nextSibling) {
+          let part = null;
+          if (child.nodeType === Node.ELEMENT_NODE) part = summaries.get(child);
+          else if (child.nodeType === Node.TEXT_NODE || child.nodeType === Node.CDATA_SECTION_NODE) part = textSummary(child.nodeValue);
+          if (part && part.len) summary = summary.len ? join(summary, part) : part;
+        }
+        summaries.set(el, summary);
+        lengths.set(el, summary.lead === summary.len ? 0 : summary.len - summary.lead - summary.trail);
+      }
+      return lengths;
+    }
+
+    function hideRevertButton(root = panels.chat.content) {
       // Hide Revert and Follow buttons by finding buttons with specific text in snackbar
       // Note: "Looks good to me" and other action buttons should remain visible
-      panels.chat.content.querySelectorAll('.kiro-snackbar button, .kiro-snackbar-actions button').forEach(btn => {
+      root.querySelectorAll('.kiro-snackbar button, .kiro-snackbar-actions button').forEach(btn => {
         const text = (btn.textContent || '').trim().toLowerCase();
         if (text === 'revert' || text === 'follow') {
           btn.style.display = 'none';
@@ -3231,7 +3528,7 @@
       });
 
       // Hide Trust buttons (shield icon) - these open dialogs that are hard to use on mobile
-      panels.chat.content.querySelectorAll('button').forEach(btn => {
+      root.querySelectorAll('button').forEach(btn => {
         const ariaLabel = (btn.getAttribute('aria-label') || '').toLowerCase();
         const title = (btn.getAttribute('title') || '').toLowerCase();
         const hasShieldIcon = btn.querySelector('.codicon-shield, .codicon-verified, .codicon-shield-check, [class*="shield"]');
@@ -3242,48 +3539,35 @@
       });
 
       // Hide Restore buttons - clicking wrong checkpoint is too risky on mobile
-      panels.chat.content.querySelectorAll('button, [role="button"], span, div, a').forEach(el => {
-        const text = (el.textContent || '').trim().toLowerCase();
-        const ariaLabel = (el.getAttribute('aria-label') || '').toLowerCase();
-
-        if (text === 'restore' || ariaLabel === 'restore') {
-          el.style.display = 'none';
-        }
+      const restoreTargets = 'button, [role="button"], span, div, a';
+      findElementsWithExactText(root, 'restore', restoreTargets).forEach(el => { el.style.display = 'none'; });
+      root.querySelectorAll('button[aria-label], [role="button"][aria-label], span[aria-label], div[aria-label], a[aria-label]').forEach(el => {
+        if (el.getAttribute('aria-label').toLowerCase() === 'restore') el.style.display = 'none';
       });
 
       // Hide hashtag button (context menu) - not useful on mobile
-      panels.chat.content.querySelectorAll('button, [role="button"]').forEach(el => {
+      root.querySelectorAll('button, [role="button"]').forEach(el => {
         const text = (el.textContent || '').trim();
         const hasHashIcon = el.querySelector('[class*="hash"], .codicon-symbol-key');
         if (text === '#' || hasHashIcon) {
           el.style.display = 'none';
           el.style.pointerEvents = 'none';
-          el.onclick = (e) => { e.preventDefault(); e.stopPropagation(); return false; };
         }
       });
 
-      // Hide "changes accepted" expand arrow and "View all" button
-      panels.chat.content.querySelectorAll('*').forEach(el => {
-        const text = (el.textContent || '').trim().toLowerCase();
+      // Hide "View all" links/buttons
+      findElementsWithExactText(root, 'view all').forEach(el => { el.style.display = 'none'; });
 
-        // Hide "View all" links/buttons
-        if (text === 'view all') {
+      // Hide expand/collapse arrows (chevrons) near "changes accepted"
+      root.querySelectorAll('.codicon-chevron-right, .codicon-chevron-down, .codicon-chevron-up').forEach(el => {
+        const parent = el.closest('[class*="change"], [class*="Change"], [class*="accepted"], [class*="Accepted"]');
+        if (parent || (el.parentElement && el.parentElement.textContent.toLowerCase().includes('change'))) {
           el.style.display = 'none';
-        }
-
-        // Hide expand/collapse arrows (chevrons) near "changes accepted"
-        if (el.classList && (el.classList.contains('codicon-chevron-right') ||
-          el.classList.contains('codicon-chevron-down') ||
-          el.classList.contains('codicon-chevron-up'))) {
-          const parent = el.closest('[class*="change"], [class*="Change"], [class*="accepted"], [class*="Accepted"]');
-          if (parent || (el.parentElement && el.parentElement.textContent.toLowerCase().includes('change'))) {
-            el.style.display = 'none';
-          }
         }
       });
 
       // Hide the entire "changes accepted" notification bar with file list
-      panels.chat.content.querySelectorAll('[class*="snackbar"], [class*="Snackbar"], [class*="notification"], [class*="Notification"]').forEach(el => {
+      root.querySelectorAll('[class*="snackbar"], [class*="Snackbar"], [class*="notification"], [class*="Notification"]').forEach(el => {
         const text = (el.textContent || '').toLowerCase();
         if (text.includes('changes accepted') || text.includes('change accepted')) {
           el.style.display = 'none';
@@ -3291,7 +3575,7 @@
       });
 
       // Also hide file chips/badges that show changed files (like "snapshot.js")
-      panels.chat.content.querySelectorAll('[class*="file-chip"], [class*="fileChip"], [class*="file-badge"], [class*="fileBadge"]').forEach(el => {
+      root.querySelectorAll('[class*="file-chip"], [class*="fileChip"], [class*="file-badge"], [class*="fileBadge"]').forEach(el => {
         const parent = el.closest('[class*="change"], [class*="Change"], [class*="accepted"], [class*="Accepted"]');
         if (parent) {
           el.style.display = 'none';
@@ -3299,7 +3583,7 @@
       });
 
       // Hide message action buttons (copy, undo, redo icons on right side of messages)
-      panels.chat.content.querySelectorAll('[class*="action"], [class*="Action"]').forEach(el => {
+      root.querySelectorAll('[class*="action"], [class*="Action"]').forEach(el => {
         const hasCopyIcon = el.querySelector('.codicon-copy, .codicon-clippy, [class*="copy"]');
         const hasUndoIcon = el.querySelector('.codicon-discard, .codicon-undo, [class*="undo"]');
         const hasRedoIcon = el.querySelector('.codicon-redo, [class*="redo"]');
@@ -3311,7 +3595,7 @@
       });
 
       // Also hide standalone copy/undo buttons
-      panels.chat.content.querySelectorAll('button, [role="button"]').forEach(btn => {
+      root.querySelectorAll('button, [role="button"]').forEach(btn => {
         const ariaLabel = (btn.getAttribute('aria-label') || '').toLowerCase();
         const title = (btn.getAttribute('title') || '').toLowerCase();
         const hasCopyIcon = btn.querySelector('.codicon-copy, .codicon-clippy');
@@ -3328,9 +3612,8 @@
       });
     }
 
-    function removePlaceholderText() {
-      const content = panels.chat.content;
-      content.querySelectorAll('[class*="placeholder"], [class*="Placeholder"]').forEach(el => {
+    function removePlaceholderText(root = panels.chat.content) {
+      root.querySelectorAll('[class*="placeholder"], [class*="Placeholder"]').forEach(el => {
         if (!el.matches('[contenteditable], textarea, input, [data-lexical-editor]') &&
           !el.querySelector('[contenteditable], textarea, input, [data-lexical-editor]')) {
           el.style.display = 'none';
@@ -3338,8 +3621,8 @@
       });
     }
 
-    function fixContextWindowCircles() {
-      panels.chat.content.querySelectorAll('svg').forEach(svg => {
+    function fixContextWindowCircles(root = panels.chat.content) {
+      root.querySelectorAll('svg').forEach(svg => {
         const circles = svg.querySelectorAll('circle');
         if (circles.length >= 1) {
           let progressCircle = null;
@@ -3354,7 +3637,7 @@
             const r = progressCircle.getAttribute('r') || '6';
             const strokeWidth = progressCircle.getAttribute('stroke-width') || '2';
 
-            const trackCircle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            const trackCircle = svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'circle');
             trackCircle.setAttribute('cx', cx);
             trackCircle.setAttribute('cy', cy);
             trackCircle.setAttribute('r', r);
@@ -3769,6 +4052,14 @@
           // Copy on the phone instead of forwarding to Kiro (which would copy to
           // the desktop clipboard). Runs synchronously so the browser still
           // treats the copy as part of the tap.
+          // The earlier-turns button exists only on the phone; never forward it.
+          const earlierTurnsBtn = t.closest('.kmb-earlier-turns-button');
+          if (earlierTurnsBtn) {
+            e.preventDefault(); e.stopPropagation();
+            showEarlierTurns(earlierTurnsBtn);
+            return;
+          }
+
           const copyBtn = t.closest('[data-streamdown="code-block-copy-button"]');
           if (copyBtn && handleCodeBlockCopy(copyBtn)) {
             e.preventDefault(); e.stopPropagation();
@@ -4204,6 +4495,10 @@
       inputSelectors.forEach(selector => {
         content.querySelectorAll(selector).forEach(el => {
           el.style.cursor = 'text';
+          // Nodes survive the morph across updates, so bind the listeners once per
+          // node instead of adding another pair on every render.
+          if (el._typingListenersAttached) return;
+          el._typingListenersAttached = true;
           el.addEventListener('focus', () => { isTypingInKiroInput = true; });
           el.addEventListener('blur', () => { setTimeout(() => { isTypingInKiroInput = false; }, 200); });
           // No Enter-to-send here either: these are snapshot copies of Kiro's own
@@ -4971,23 +5266,30 @@
       // Look for elements that contain date patterns (history items have dates)
       const datePattern = /\d{1,2}\/\d{1,2}\/\d{4}|\d{1,2}:\d{2}:\d{2}\s*(AM|PM)?/i;
 
+      // Trimmed text lengths for every element, computed in one pass so the
+      // length filter below runs before reading textContent (which is quadratic
+      // in DOM depth when done for every div of a long chat).
+      const trimmedTextLengths = computeTrimmedTextLengths(content);
+
       content.querySelectorAll('div, li, article, section').forEach(el => {
         // Skip if already has handler
         if (el.onclick) return;
-        // Skip inputs
-        if (el.matches('[contenteditable], textarea, input')) return;
         // Skip very large containers
         if (el.children.length > 15) return;
+        // History items have 20-500 characters of text
+        const textLength = trimmedTextLengths.get(el);
+        if (!(textLength > 20 && textLength < 500)) return;
+        // Skip inputs
+        if (el.matches('[contenteditable], textarea, input')) return;
         // Skip if inside tab or toggle
         if (el.closest('[role="tab"]') || el.closest('.kiro-toggle-switch')) return;
 
         const text = el.textContent || '';
         const hasDate = datePattern.test(text);
         const hasIcon = el.querySelector('svg, [class*="icon"], [class*="Icon"], .codicon');
-        const textLength = text.trim().length;
 
         // History items typically have: date + some text (20-500 chars) + possibly an icon
-        if (hasDate && textLength > 20 && textLength < 500) {
+        if (hasDate) {
           // Check if this looks like a list item (has siblings with similar structure)
           const parent = el.parentElement;
           const siblings = parent ? [...parent.children].filter(c => c.tagName === el.tagName) : [];
@@ -5303,8 +5605,218 @@
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && (!ws || ws.readyState !== WebSocket.OPEN)) connect();
+      if (document.visibilityState !== 'visible') return;
+      // A socket that dropped while hidden may also have missed updates.
+      const socketWasDown = !ws || ws.readyState !== WebSocket.OPEN;
+      if (socketWasDown) connect();
+      if ((missedUpdateWhileHidden || socketWasDown) && selectedCascadeId) {
+        missedUpdateWhileHidden = false;
+        schedulePushedUpdate(activePanel);
+      }
     });
+
+    // =============================================================================
+    // Performance profiling (opt-in: open the page with ?perf=1)
+    //
+    // Wraps the chat update pipeline with timers and counters and posts a summary
+    // line to /log every 10 seconds, where it shows up in the server console as
+    // "[Client Log] [perf] ...". Must run before connect() so the wrappers and the
+    // ResizeObserver patch are in place before the first render.
+    // =============================================================================
+    if (new URLSearchParams(window.location.search).has('perf')) {
+      const PERF_WINDOW_MS = 10000;
+      const LAG_TICK_MS = 250;
+      let perfTimings = new Map();
+      let perfCounters = new Map();
+
+      const record = (name, ms) => {
+        let t = perfTimings.get(name);
+        if (!t) { t = { n: 0, total: 0, max: 0 }; perfTimings.set(name, t); }
+        t.n++; t.total += ms; if (ms > t.max) t.max = ms;
+      };
+      const bump = (name, n = 1) => perfCounters.set(name, (perfCounters.get(name) || 0) + n);
+      const wrapSync = (name, fn) => function (...args) {
+        const start = performance.now();
+        try { return fn.apply(this, args); } finally { record(name, performance.now() - start); }
+      };
+
+      // WebSocket update rate, and how many arrive while a render is still running.
+      handleMessage = (orig => function (data) {
+        bump(`ws_${data?.type}${data?.panel ? '_' + data.panel : ''}`);
+        if (data?.type === 'snapshot_update' && isRendering) bump('wsWhileRendering');
+        return orig.apply(this, arguments);
+      })(handleMessage);
+
+      // Time to response headers and bytes on the wire for the polling endpoints.
+      const perfFetch = window.fetch;
+      window.fetch = async function (...args) {
+        const url = typeof args[0] === 'string' ? args[0] : '';
+        const match = url.match(/^\/(snapshot|styles|editor|tasks)\//);
+        if (!match) return perfFetch.apply(this, args);
+        const start = performance.now();
+        const response = await perfFetch.apply(this, args);
+        record(`fetch_${match[1]}`, performance.now() - start);
+        const len = parseInt(response.headers.get('content-length') || '0', 10);
+        if (len) bump(`${match[1]}KB`, Math.round(len / 1024));
+        return response;
+      };
+
+      // Full chat update: fetch + JSON parse + render.
+      fetchChatSnapshot = (orig => async function (...args) {
+        const start = performance.now();
+        try { return await orig.apply(this, args); } finally { record('chatUpdateTotal', performance.now() - start); }
+      })(fetchChatSnapshot);
+
+      renderChatSnapshot = (orig => function (...args) {
+        if (isRendering) bump('renderSkippedBusy');
+        const hashBefore = lastChatContentHash;
+        const start = performance.now();
+        try { return orig.apply(this, args); } finally {
+          record('renderChat', performance.now() - start);
+          if (lastChatContentHash !== hashBefore) bump('renderContentChanged');
+        }
+      })(renderChatSnapshot);
+
+      prepareChatSnapshot = wrapSync('prepareSnapshot', prepareChatSnapshot);
+      morphChatBody = wrapSync('morph', morphChatBody);
+      removePlaceholderText = wrapSync('removePlaceholderText', removePlaceholderText);
+      fixContextWindowCircles = wrapSync('fixContextWindowCircles', fixContextWindowCircles);
+      hideRevertButton = wrapSync('hideRevertButton', hideRevertButton);
+      makeInteractive = wrapSync('makeInteractive', makeInteractive);
+      renderEditorSnapshot = wrapSync('renderEditor', renderEditorSnapshot);
+
+      // Count ResizeObserver callbacks (each one can force a layout via scrollTop).
+      const NativeResizeObserver = window.ResizeObserver;
+      if (NativeResizeObserver) {
+        window.ResizeObserver = class extends NativeResizeObserver {
+          constructor(callback) {
+            super((...cbArgs) => { bump('resizeObserverCallbacks'); return callback(...cbArgs); });
+          }
+        };
+      }
+
+      // Main-thread blocking: how late a fixed-interval timer fires.
+      let expectedTick = performance.now() + LAG_TICK_MS;
+      setInterval(() => {
+        const now = performance.now();
+        const lag = Math.max(0, now - expectedTick);
+        expectedTick = now + LAG_TICK_MS;
+        if (lag > 50) { bump('blockedOver50ms'); bump('blockedMs', Math.round(lag)); }
+        record('timerLag', lag);
+      }, LAG_TICK_MS);
+
+      const describeAnimations = () => {
+        if (typeof document.getAnimations !== 'function') return 'animations=unsupported';
+        const running = document.getAnimations().filter(a => a.playState === 'running');
+        let infinite = 0, transitions = 0;
+        const byName = new Map();
+        for (const a of running) {
+          if (a.effect?.getTiming?.().iterations === Infinity) infinite++;
+          if (typeof CSSTransition !== 'undefined' && a instanceof CSSTransition) transitions++;
+          const name = a.animationName || a.transitionProperty || 'other';
+          byName.set(name, (byName.get(name) || 0) + 1);
+        }
+        const top = [...byName.entries()].sort((x, y) => y[1] - x[1]).slice(0, 5)
+          .map(([n, c]) => `${n}:${c}`).join(',');
+        return `animRunning=${running.length} animInfinite=${infinite} transitions=${transitions} animTop=[${top}]`;
+      };
+
+      const countCssRules = () => {
+        let rules = 0;
+        for (const sheet of document.styleSheets) {
+          try { rules += sheet.cssRules.length; } catch (e) { }
+        }
+        return rules;
+      };
+
+      setInterval(() => {
+        const parts = [`[perf] window=${PERF_WINDOW_MS / 1000}s visible=${document.visibilityState} panel=${activePanel}`];
+        for (const [name, t] of perfTimings) {
+          parts.push(`${name}=${t.n}x avg ${(t.total / t.n).toFixed(1)}ms max ${t.max.toFixed(1)}ms`);
+        }
+        for (const [name, v] of perfCounters) parts.push(`${name}=${v}`);
+        const chatBody = document.getElementById('chatBody');
+        parts.push(`chatNodes=${chatBody ? chatBody.getElementsByTagName('*').length : 0}`);
+        parts.push(`cssRules=${countCssRules()}`);
+        parts.push(describeAnimations());
+        logToServer(parts.join(' | '));
+        perfTimings = new Map();
+        perfCounters = new Map();
+      }, PERF_WINDOW_MS);
+
+      // Scroll-jump detector: report when the chat goes from well down the page to
+      // the top, either through an explicit scrollTop write (with the caller's
+      // stack) or implicitly (content replaced, or an inner element scrolling).
+      const HISTORY_SELECTOR = SESSION_HISTORY_SELECTOR;
+      const MAX_JUMP_LOGS = 5;
+      let jumpLogs = 0;
+      let lastExplicitTopWrite = 0;
+      const describeEl = (el) => el
+        ? `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}.${String(el.className?.baseVal ?? el.className ?? '').trim().split(/\s+/).slice(0, 4).join('.')}`
+        : 'none';
+      const historyMatch = () => {
+        const m = panels.chat.content.querySelector(HISTORY_SELECTOR);
+        return m ? `${describeEl(m)} data-kr=${m.getAttribute('data-kr')}` : 'none';
+      };
+      const innerScrollers = () => {
+        const body = document.getElementById('chatBody');
+        if (!body) return 'none';
+        const found = [];
+        for (const el of body.getElementsByTagName('*')) {
+          if (el.scrollHeight <= el.clientHeight + 10) continue;
+          const oy = getComputedStyle(el).overflowY;
+          if (oy === 'auto' || oy === 'scroll') found.push(`${describeEl(el)}(top=${Math.round(el.scrollTop)} h=${el.scrollHeight})`);
+          if (found.length >= 3) break;
+        }
+        return found.join(',') || 'none';
+      };
+
+      const scrollTopDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+      if (scrollTopDesc?.set) {
+        Object.defineProperty(Element.prototype, 'scrollTop', {
+          configurable: true,
+          enumerable: scrollTopDesc.enumerable,
+          get: scrollTopDesc.get,
+          set(value) {
+            const chat = panels.chat.content;
+            if (chat && (this === chat || chat.contains(this)) && value < 50) {
+              const current = scrollTopDesc.get.call(this);
+              if (current > 500) {
+                lastExplicitTopWrite = performance.now();
+                if (jumpLogs < MAX_JUMP_LOGS) {
+                  jumpLogs++;
+                  const stack = (new Error().stack || '').split('\n').slice(1, 5).map(s => s.trim()).join(' <- ');
+                  logToServer(`[perf] scrollJump explicit el=${describeEl(this)} from=${Math.round(current)} to=${value} historyMatch=${historyMatch()} stack=${stack}`);
+                }
+              }
+            }
+            scrollTopDesc.set.call(this, value);
+          }
+        });
+      }
+
+      let lastChatScrollTop = 0;
+      panels.chat.content.addEventListener('scroll', () => {
+        const el = panels.chat.content;
+        const top = el.scrollTop;
+        if (lastChatScrollTop > 500 && top < 50 && performance.now() - lastExplicitTopWrite > 300 && jumpLogs < MAX_JUMP_LOGS) {
+          jumpLogs++;
+          logToServer(`[perf] scrollJump implicit from=${Math.round(lastChatScrollTop)} to=${Math.round(top)} scrollHeight=${el.scrollHeight} clientHeight=${el.clientHeight} historyMatch=${historyMatch()} innerScrollers=${innerScrollers()}`);
+        }
+        lastChatScrollTop = top;
+      }, { passive: true });
+
+      // Report the chat's scroll state each window so a stuck-at-top view is
+      // visible even when no jump is caught.
+      setInterval(() => {
+        const el = panels.chat.content;
+        if (activePanel !== 'chat' || !el) return;
+        logToServer(`[perf] scrollState top=${Math.round(el.scrollTop)} scrollHeight=${el.scrollHeight} clientHeight=${el.clientHeight} followMode=${chatFollowMode} historyMatch=${historyMatch()} innerScrollers=${innerScrollers()}`);
+        jumpLogs = 0;
+      }, PERF_WINDOW_MS);
+
+      logToServer(`[perf] client profiling on, ua="${navigator.userAgent}"`);
+    }
 
     // Initialize
     connect();

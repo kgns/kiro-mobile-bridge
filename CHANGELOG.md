@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2026-11-27
+
+- fix: chat jumped to the top on every update in some chats
+  - The "session history view" check matched any class containing "history", including Kiro's file icons for files such as `change_history.py`. It now matches only Kiro's history view (`.session-history`, `.session-history-list`), on the phone and in the server-side capture.
+- feat: long chats show the latest 4 turns, with a **Show earlier turns** button
+  - The server cuts older turns from the copy it sends; each tap adds 4 more (`POST /earlier-turns/:id`) and the view stays on the message you were reading.
+  - Kiro's own "Load earlier messages" comes back once every loaded turn is shown. Switching to another chat starts from 4 turns again.
+  - Click targeting is unaffected: turns are cut after the per-element click references are stamped.
+- perf: much less work on the phone per update
+  - The mobile-only cleanup (hiding Revert/Restore/Trust buttons and similar) runs on the parsed snapshot before it is merged into the page, without reading the text of every element.
+  - Turns are matched by their id when merging, so new prompts and earlier turns no longer rewrite every message; switching chats replaces the page instead of merging two unrelated conversations.
+  - Updates render at most once per second and are skipped while the page is hidden, with one refresh when it is shown again.
+  - Kiro's hidden session-loading overlay no longer runs its animations forever.
+  - Snapshot and CSS responses are gzipped.
+- perf: much less work in Kiro
+  - No polling while no phone is connected; discovery runs right away when a phone connects and no Kiro window is known yet.
+  - A watcher inside Kiro's chat page counts DOM changes, so polls copy the chat only when it changed (plus a safety copy every 10s).
+  - Active polling interval 200ms -> 500ms (the phone renders at most once per second anyway).
+- feat: `CDP_PORTS` environment variable to choose which ports are scanned for Kiro
+- feat: opt-in profiling with `--perf` (server) and `?perf=1` (phone)
+- fix: chat input focus listeners were added again on every render
+- docs: enable Kiro's debugging port permanently through `argv.json` instead of launching Kiro from a terminal
+- docs: configuration and profiling sections, and an example systemd user service (`examples/systemd/kiro-mobile-bridge.service`)
+
 ## 2026-07-21
 
 - change: make the OTP access code reusable for the life of the server
